@@ -1,0 +1,168 @@
+schemaVersion: '0.3'
+assumeRole: "{{AutomationAssumeRole}}"
+description: This Document Created as part of CloudFormation stack.
+  This document install the Azure Pipelines agent software on the
+  instance, send a signal to the LifeCycleHook to put the instance InService
+parameters:
+  InstanceId:
+    type: String
+  ASGName:
+    type: String
+    description: The name of the Auto Scaling Group.
+  LCHName:
+    type: String
+    default: LifeCycleHookScaleOut
+    description: The name of the Life Cycle Hook.
+  AgentURL:
+    type: String
+    description: The SSM Parameter containing the URL to download the Azure DevOps Agent
+  AgentToken:
+    type: String
+    description: The name of the SecureString Parameter that contains the Personal Access Token (PAT)
+      of DomainUserName
+  AgentPool:
+    type: String
+    description: The name of the SecureString Parameter that contains the Agent Pool Name
+      of DomainUserName
+  OrganizationURL:
+    type: String
+    description: "URL of the server. For example: https://dev.azure.com/myorganization or http://my-azure-devops-server:8080/tfs"
+  AutomationAssumeRole:
+    type: String
+    description: "(Required) The ARN of the role that allows Automation to
+      perform the actions on your behalf."
+mainSteps:
+- name: verifyInstancesOnlineSSM
+  action: aws:waitForAwsResourceProperty
+  timeoutSeconds: 600
+  onFailure: step:AbandonLifecycleAction
+  inputs:
+    Service: ssm
+    Api: DescribeInstanceInformation
+    InstanceInformationFilterList:
+      - key: InstanceIds
+        valueSet:
+          - '{{ InstanceId }}'
+    PropertySelector: '$.InstanceInformationList[0].PingStatus'
+    DesiredValues:
+      - Online
+  nextStep: GetInstance
+- name: GetInstance
+  action: aws:executeAwsApi
+  maxAttempts: 15
+  onFailure: step:AbandonLifecycleAction
+  inputs:
+    Service: ssm
+    Api: DescribeInstanceInformation
+    Filters:
+    - Key: InstanceIds
+      Values: ["{{ InstanceId }}"]
+  outputs:
+  - Name: myInstance
+    Selector: "$.InstanceInformationList[0].InstanceId"
+    Type: String
+  - Name: platform
+    Selector: "$.InstanceInformationList[0].PlatformType"
+    Type: String
+- name: ChooseOSforCommands
+  action: aws:branch
+  inputs:
+    Choices:
+    - NextStep: runPowerShellCommand
+      Variable: "{{GetInstance.platform}}"
+      StringEquals: Windows
+    - NextStep: runShellCommand
+      Variable: "{{GetInstance.platform}}"
+      StringEquals: Linux
+    Default: AbandonLifecycleAction
+- name: runPowerShellCommand
+  action: aws:runCommand
+  nextStep: ContinueLifecycleAction
+  onFailure: step:AbandonLifecycleAction
+  inputs:
+    DocumentName: AWS-RunPowerShellScript
+    InstanceIds:
+    - "{{ InstanceId }}"
+    Parameters:
+      executionTimeout: '7200'
+      commands: |-
+        $ErrorActionPreference="Stop"
+        If(-NOT ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent() ).IsInRole( [Security.Principal.WindowsBuiltInRole] "Administrator")){ throw "Run command in an administrator PowerShell prompt"}
+        If($PSVersionTable.PSVersion -lt (New-Object System.Version("3.0"))){ throw "The minimum version of Windows PowerShell that is required by the script (3.0) does not match the currently running version of Windows PowerShell." }
+        If(-NOT (Test-Path $env:SystemDrive\'azagent')){mkdir $env:SystemDrive\'azagent'}
+        cd $env:SystemDrive\'azagent';
+        #for($i=1; $i -lt 100; $i++){$destFolder="A"+$i.ToString()
+        #if(-NOT (Test-Path ($destFolder))){mkdir $destFolder;cd $destFolder;break;}}
+        $agentZip="$PWD\agent.zip";$DefaultProxy=[System.Net.WebRequest]::DefaultWebProxy
+        $securityProtocol=@()
+        $securityProtocol+=[Net.ServicePointManager]::SecurityProtocol
+        $securityProtocol+=[Net.SecurityProtocolType]::Tls12
+        [Net.ServicePointManager]::SecurityProtocol=$securityProtocol
+        $WebClient=New-Object Net.WebClient
+        $Uri = (Get-SSMParameterValue -Name {{ AgentURL }}).Parameters[0].Value
+        if($DefaultProxy -and (-not $DefaultProxy.IsBypassed($Uri))){$WebClient.Proxy= New-Object Net.WebProxy($DefaultProxy.GetProxy($Uri).OriginalString, $True);}
+        $WebClient.DownloadFile($Uri, $agentZip)
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::ExtractToDirectory( $agentZip, "$PWD")
+        $token = (Get-SSMParameterValue -Name {{ AgentToken }} -WithDecryption $True).Parameters[0].Value
+        .\config.cmd --unattended --pool {{ AgentPool }} --agent $env:COMPUTERNAME --runAsService --windowsLogonAccount "NT AUTHORITY\SYSTEM" --work '_work' --url {{ OrganizationURL }} --auth PAT --token $token
+        Remove-Item $agentZip
+
+        # You can remove the remaing line of code if you do not want the Git client automatically installed
+        Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; iex ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))
+        C:\ProgramData\chocolatey\bin\choco install git.install -y -f  -Wait
+
+        # You can remove the remaing line of code if you do not want the Visual Studio Build tools automatically installed.
+        $vs_buildtools="$PWD\vs_buildtools.exe";
+        wget https://aka.ms/vs/17/release/vs_buildtools.exe -UseBasicParsing -outfile $vs_buildtools
+        & $vs_buildtools --quiet --allWorkloads --includeOptional
+- name: runShellCommand
+  action: aws:runCommand
+  nextStep: ContinueLifecycleAction
+  onFailure: step:AbandonLifecycleAction
+  inputs:
+    DocumentName: AWS-RunShellScript
+    InstanceIds:
+    - "{{ InstanceId }}"
+    Parameters:
+      executionTimeout: '7200'
+      commands: |-
+        #Add an initial pause to let yum finish initializing
+        sleep 1m;
+        #install Prerequisities
+        yum install dotnet-sdk-6.0 -y;
+        #install agent
+        mkdir /opt/azagent;
+        chown ec2-user /opt/azagent;
+        cd /opt/azagent;
+        Uri=$(aws ssm get-parameter --name {{ AgentURL }} --query "Parameter.Value" --output text);
+        sudo -u ec2-user wget -q $Uri -O az_agent.tar.gz || exit 22;
+        sudo -u ec2-user tar zvxf az_agent.tar.gz || exit 22;
+        token=$(aws ssm get-parameter --name {{ AgentToken }} --with-decryption --query "Parameter.Value" --output text);
+        sudo -i -u ec2-user /opt/azagent/env.sh;
+        sudo -i -u ec2-user /opt/azagent/config.sh --unattended --url {{ OrganizationURL }} --auth pat --token $token --pool {{ AgentPool }} || exit 22;
+        /opt/azagent/svc.sh install ec2-user;
+        /opt/azagent/svc.sh start;
+        yum install git -y;
+- name: ContinueLifecycleAction
+  action: aws:executeAwsApi
+  maxAttempts: 15
+  isEnd: true
+  inputs:
+    Service: autoscaling
+    Api: CompleteLifecycleAction
+    AutoScalingGroupName: "{{ ASGName }}"
+    InstanceId: "{{ InstanceId }}"
+    LifecycleActionResult: CONTINUE
+    LifecycleHookName: "{{ LCHName }}"
+- name: AbandonLifecycleAction
+  action: aws:executeAwsApi
+  maxAttempts: 15
+  isEnd: true
+  inputs:
+    Service: autoscaling
+    Api: CompleteLifecycleAction
+    AutoScalingGroupName: "{{ ASGName }}"
+    InstanceId: "{{ InstanceId }}"
+    LifecycleActionResult:  ABANDON
+    LifecycleHookName: "{{ LCHName }}"
